@@ -1,0 +1,11 @@
+.env
+.env.*
+.DS_Store
+*.log
+.blood/
+*.dylib
+*.so
+__pycache__/
+dist/
+db/
+work/

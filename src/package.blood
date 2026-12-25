@@ -1,0 +1,4 @@
+Package {
+    name: "cronblood"
+    ffi: Ffi { symbols: ["cb_*"] }
+}
