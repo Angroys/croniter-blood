@@ -1,0 +1,430 @@
+/// The search for the next or previous run time of a parsed cron schedule.
+///
+/// Times are whole seconds of wall clock counted from 0001-01-01 00:00:00, so they are never negative.
+/// A schedule is the byte record that `parse.blood` writes:
+///   0      number of fields (5, 6 or 7)
+///   1      1 when the day-of-month or day-of-week text starts with an asterisk
+///   2, 3   u16 count of (weekday, nth) pairs
+///   4, 5   u16 count of nearest-weekday days
+///   6..20  seven u16 counts, one per field
+///   20..   the values of every field as u16, the pairs (2 bytes each), the days (1 byte each), then text
+namespace cronblood
+
+pub const ANY: i64 = 65535
+pub const LAST: i64 = 65534
+pub const HEAD: u64 = 20
+
+const MINUTE: u64 = 0
+const HOUR: u64 = 1
+const DAY: u64 = 2
+const MONTH: u64 = 3
+const DOW: u64 = 4
+const SECOND: u64 = 5
+const YEAR: u64 = 6
+
+pub const DAY_SECS: i64 = 86400
+/// 9999-12-31 is this many days after 0001-01-01.
+pub const MAX_DAY: i64 = 3652058
+/// 1970-01-01 is this many seconds after 0001-01-01.
+pub const EPOCH_SECS: i64 = 62135596800
+pub const MICROS: i64 = 1000000
+
+pub const PREV: i64 = 1
+pub const DAY_OR: i64 = 2
+pub const CRON_BUG: i64 = 4
+
+/// No run time was found before the search limit or the ends of the calendar.
+pub struct Exhausted {}
+
+/// The record is not a well-formed schedule.
+pub struct BadRecord {}
+
+const MONTH_DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+const BEFORE_MONTH: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+
+@derive(Copy)
+pub struct Wall {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub hour: i64
+    pub minute: i64
+    pub second: i64
+}
+
+@derive(Copy)
+pub struct Sched {
+    fields: u64
+    starred: bool
+    /// Where each field's values begin, and how many there are.
+    at: [u64; 7]
+    count: [u64; 7]
+    /// The field holds an asterisk, so it restricts nothing.
+    open: [bool; 7]
+    pairs_at: u64
+    pairs: u64
+    near_at: u64
+    near: u64
+}
+
+pub fn is_leap(y: i64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+
+pub fn month_len(y: i64, m: i64) -> i64 {
+    if m == 2 && is_leap(y) { 29 } else { MONTH_DAYS[(m - 1).to_u64()] }
+}
+
+/// Days from 0001-01-01.
+pub fn day_number(y: i64, m: i64, d: i64) -> i64 {
+    let p = y - 1
+    let n = p * 365 + p / 4 - p / 100 + p / 400 + BEFORE_MONTH[(m - 1).to_u64()] + d - 1
+    if m > 2 && is_leap(y) { n + 1 } else { n }
+}
+
+/// Sunday is 0.
+pub fn weekday(y: i64, m: i64, d: i64) -> i64 { (day_number(y, m, d) + 1) % 7 }
+
+pub fn to_secs(w: Wall) -> i64 {
+    day_number(w.year, w.month, w.day) * DAY_SECS + w.hour * 3600 + w.minute * 60 + w.second
+}
+
+pub fn from_secs(t: i64) -> Wall {
+    let days = t / DAY_SECS
+    let left = t % DAY_SECS
+    // Civil-from-days on a calendar whose year starts in March.
+    let z = days + 306
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400
+    Wall {
+        year: if m <= 2 { y + 1 } else { y },
+        month: m,
+        day: doy - (153 * mp + 2) / 5 + 1,
+        hour: left / 3600,
+        minute: left % 3600 / 60,
+        second: left % 60,
+    }
+}
+
+priv fn shift_secs(w: Wall, delta: i64) -> Wall fails { Exhausted } {
+    let t = to_secs(w) + delta
+    if t < 0 || t >= (MAX_DAY + 1) * DAY_SECS { fail Exhausted {} }
+    from_secs(t)
+}
+
+/// Move by whole days, then to the first or the last second of the day.
+priv fn shift_days(w: Wall, delta: i64, prev: bool) -> Wall fails { Exhausted } {
+    let r = w
+    let d = w.day + delta
+    if d >= 1 && d <= month_len(w.year, w.month) { r.day = d } else { r = shift_secs(w, delta * DAY_SECS)? }
+    edge_of_day(mut r, prev)
+    r
+}
+
+priv fn edge_of_day(mut w: Wall, prev: bool) {
+    w.hour = if prev { 23 } else { 0 }
+    w.minute = if prev { 59 } else { 0 }
+    w.second = if prev { 59 } else { 0 }
+}
+
+pub fn u16_at(b: [u8], at: u64) -> i64 { b[at].to_i64() | (b[at + 1].to_i64() << 8) }
+
+pub fn read_sched(b: [u8]) -> Sched fails { BadRecord } {
+    if b.len() < HEAD { fail BadRecord {} }
+    let s = Sched {
+        fields: b[0].to_u64(),
+        starred: b[1] == 1,
+        at: [0, 0, 0, 0, 0, 0, 0],
+        count: [0, 0, 0, 0, 0, 0, 0],
+        open: [false, false, false, false, false, false, false],
+        pairs_at: 0,
+        pairs: u16_at(b, 2).to_u64(),
+        near_at: 0,
+        near: u16_at(b, 4).to_u64(),
+    }
+    if s.fields < 5 || s.fields > 7 { fail BadRecord {} }
+    let at: u64 = HEAD
+    for f in 0..7 {
+        let n = u16_at(b, 6 + f * 2).to_u64()
+        s.at[f] = at
+        s.count[f] = n
+        if f < s.fields && n == 0 { fail BadRecord {} }
+        at += n * 2
+        if at > b.len() { fail BadRecord {} }
+        for i in 0..n {
+            if u16_at(b, s.at[f] + i * 2) == ANY { s.open[f] = true }
+        }
+    }
+    s.pairs_at = at
+    s.near_at = at + s.pairs * 2
+    if s.near_at + s.near > b.len() { fail BadRecord {} }
+    s
+}
+
+priv fn value(b: [u8], s: Sched, f: u64, i: u64) -> i64 { u16_at(b, s.at[f] + i * 2) }
+
+/// How far ahead the nearest allowed value is, wrapping at `span`. A `span` of 0 means no wrapping.
+priv fn ahead(b: [u8], s: Sched, f: u64, x: i64, span: i64) -> Option<i64> {
+    for i in 0..s.count[f] {
+        let d = value(b, s, f, i)
+        if span > 0 {
+            if d == LAST { d = span } else if d > span { continue }
+        }
+        if d >= x { return .Some(d - x) }
+    }
+    if span == 0 { return .None }
+    .Some(value(b, s, f, 0) - x + span)
+}
+
+/// The same looking back: the answer is zero or negative.
+priv fn behind(b: [u8], s: Sched, f: u64, x: i64, span: i64) -> Option<i64> {
+    let n = s.count[f]
+    let last = false
+    for k in 0..n {
+        let d = value(b, s, f, n - 1 - k)
+        if d == LAST { last = true } else if d <= x { return .Some(d - x) }
+    }
+    if last { return .Some(-x) }
+    if span == 0 { return .None }
+    let pick = value(b, s, f, n - 1)
+    for k in 0..n {
+        let d = value(b, s, f, n - 1 - k)
+        if d <= span {
+            pick = d
+            break
+        }
+    }
+    if pick > span { return .Some(-span) }
+    .Some(pick - x - span)
+}
+
+/// Days of the month on which weekday `dow` (Sunday is 0) falls: the first one; the rest are 7 apart.
+pub fn first_weekday(y: i64, m: i64, dow: i64) -> i64 { 1 + (dow - weekday(y, m, 1) + 7) % 7 }
+
+/// The Monday-to-Friday day closest to `day` without leaving the month.
+pub fn nearest_weekday(y: i64, m: i64, day: i64) -> i64 {
+    let last = month_len(y, m)
+    let d = if day < last { day } else { last }
+    let w = weekday(y, m, d)
+    if w == 6 { return if d > 1 { d - 1 } else { d + 2 } }
+    if w == 0 { return if d < last { d + 1 } else { d - 2 } }
+    d
+}
+
+/// Of the days this month that the `#`, `L` or `W` entries name, the closest in the search direction, or 0.
+priv fn named_day(b: [u8], s: Sched, w: Wall, near: bool, prev: bool) -> i64 {
+    let best: i64 = 0
+    let n = if near { s.near } else { s.pairs }
+    for i in 0..n {
+        let c: i64 = 0
+        if near {
+            c = nearest_weekday(w.year, w.month, b[s.near_at + i].to_i64())
+        } else {
+            let first = first_weekday(w.year, w.month, b[s.pairs_at + i * 2].to_i64())
+            let nth = b[s.pairs_at + i * 2 + 1].to_i64()
+            let len = month_len(w.year, w.month)
+            if nth == 0 {
+                c = first + (len - first) / 7 * 7
+            } else {
+                c = first + (nth - 1) * 7
+                if c > len { continue }
+            }
+        }
+        if prev {
+            if c <= w.day && c > best { best = c }
+        } else if c >= w.day && (best == 0 || c < best) {
+            best = c
+        }
+    }
+    best
+}
+
+/// Apply `named_day`: true when `w` moved.
+priv fn step_named(b: [u8], s: Sched, mut w: Wall, near: bool, prev: bool) -> bool fails { Exhausted } {
+    let c = named_day(b, s, w, near, prev)
+    if c == w.day { return false }
+    let delta = if c != 0 { c - w.day } else if prev { -w.day } else { month_len(w.year, w.month) - w.day + 1 }
+    w = shift_days(w, delta, prev)?
+    true
+}
+
+@derive(Copy, Eq)
+enum Step {
+    Same
+    Moved
+    Stop
+}
+
+priv fn step_year(b: [u8], s: Sched, mut w: Wall, prev: bool) -> Step fails { Exhausted } {
+    if s.fields < 7 || s.open[YEAR] { return .Same }
+    let found = if prev { behind(b, s, YEAR, w.year, 0) } else { ahead(b, s, YEAR, w.year, 0) }
+    let .Some(d) = found else { return .Stop }
+    if d == 0 { return .Same }
+    w.year += d
+    if w.year < 1 || w.year > 9999 { fail Exhausted {} }
+    w.month = if prev { 12 } else { 1 }
+    w.day = if prev { 31 } else { 1 }
+    edge_of_day(mut w, prev)
+    .Moved
+}
+
+priv fn step_month(b: [u8], s: Sched, mut w: Wall, prev: bool) -> bool fails { Exhausted } {
+    if s.open[MONTH] { return false }
+    let d = (if prev { behind(b, s, MONTH, w.month, 12) } else { ahead(b, s, MONTH, w.month, 12) }) ?? 0
+    if d == 0 { return false }
+    let months = w.year * 12 + w.month - 1 + d
+    if months < 12 || months >= 120000 { fail Exhausted {} }
+    w.year = months / 12
+    w.month = months % 12 + 1
+    w.day = if prev { month_len(w.year, w.month) } else { 1 }
+    edge_of_day(mut w, prev)
+    true
+}
+
+priv fn has_last(b: [u8], s: Sched, f: u64) -> bool {
+    for i in 0..s.count[f] {
+        if value(b, s, f, i) == LAST { return true }
+    }
+    false
+}
+
+priv fn step_day(b: [u8], s: Sched, mut w: Wall, prev: bool) -> bool fails { Exhausted } {
+    let len = month_len(w.year, w.month)
+    if w.day == len && has_last(b, s, DAY) { return false }
+    let d: i64 = 0
+    if prev {
+        let span = if w.month == 1 { 31 } else { month_len(w.year, w.month - 1) }
+        d = behind(b, s, DAY, w.day, span) ?? 0
+    } else {
+        d = ahead(b, s, DAY, w.day, len) ?? 0
+    }
+    if d == 0 { return false }
+    w = shift_days(w, d, prev)?
+    true
+}
+
+priv fn step_dow(b: [u8], s: Sched, mut w: Wall, prev: bool) -> bool fails { Exhausted } {
+    let x = weekday(w.year, w.month, w.day)
+    let d = (if prev { behind(b, s, DOW, x, 7) } else { ahead(b, s, DOW, x, 7) }) ?? 0
+    if d == 0 { return false }
+    w = shift_days(w, d, prev)?
+    true
+}
+
+priv fn step_hour(b: [u8], s: Sched, mut w: Wall, prev: bool) -> bool fails { Exhausted } {
+    let d = (if prev { behind(b, s, HOUR, w.hour, 24) } else { ahead(b, s, HOUR, w.hour, 24) }) ?? 0
+    if d == 0 { return false }
+    let h = w.hour + d
+    if h >= 0 && h < 24 { w.hour = h } else { w = shift_secs(w, d * 3600)? }
+    w.minute = if prev { 59 } else { 0 }
+    w.second = if prev { 59 } else { 0 }
+    true
+}
+
+priv fn step_minute(b: [u8], s: Sched, mut w: Wall, prev: bool) -> bool fails { Exhausted } {
+    let d = (if prev { behind(b, s, MINUTE, w.minute, 60) } else { ahead(b, s, MINUTE, w.minute, 60) }) ?? 0
+    if d == 0 { return false }
+    let m = w.minute + d
+    if m >= 0 && m < 60 { w.minute = m } else { w = shift_secs(w, d * 60)? }
+    w.second = if prev { 59 } else { 0 }
+    true
+}
+
+priv fn step_second(b: [u8], s: Sched, mut w: Wall, prev: bool) -> bool fails { Exhausted } {
+    let d = (if prev { behind(b, s, SECOND, w.second, 60) } else { ahead(b, s, SECOND, w.second, 60) }) ?? 0
+    if d == 0 { return false }
+    let x = w.second + d
+    if x >= 0 && x < 60 { w.second = x } else { w = shift_secs(w, d)? }
+    true
+}
+
+/// The closest match strictly after (or before) `now`, in microseconds from 0001-01-01.
+/// `free_day` and `free_dow` lift the restriction of one day field.
+pub fn search(b: [u8], s: Sched, now: i64, prev: bool, years: i64, free_day: bool, free_dow: bool) -> i64 fails { Exhausted } {
+    let fine = s.fields > 5
+    let us = if prev { now - 1 } else if fine { now + MICROS } else { now + 60 * MICROS }
+    if us < 0 || us >= (MAX_DAY + 1) * DAY_SECS * MICROS { fail Exhausted {} }
+    let t = us / MICROS
+    let w = from_secs(if fine { t } else { t - t % 60 })
+    let first_year = w.year
+    while w.year - first_year <= years && first_year - w.year <= years {
+        match step_year(b, s, mut w, prev)? {
+            .Stop => break,
+            .Moved => continue,
+            .Same => {}
+        }
+        if step_month(b, s, mut w, prev)? { continue }
+        if s.near > 0 {
+            if step_named(b, s, mut w, true, prev)? { continue }
+        } else if !free_day && !s.open[DAY] {
+            if step_day(b, s, mut w, prev)? { continue }
+        }
+        if s.pairs > 0 {
+            if step_named(b, s, mut w, false, prev)? { continue }
+        } else if !free_dow && !s.open[DOW] {
+            if step_dow(b, s, mut w, prev)? { continue }
+        }
+        if !s.open[HOUR] {
+            if step_hour(b, s, mut w, prev)? { continue }
+        }
+        if !s.open[MINUTE] {
+            if step_minute(b, s, mut w, prev)? { continue }
+        }
+        if !fine {
+            w.second = 0
+        } else if !s.open[SECOND] {
+            if step_second(b, s, mut w, prev)? { continue }
+        }
+        return to_secs(w)
+    }
+    fail Exhausted {}
+}
+
+/// Cron fires when either day field matches, if both are restricted by plain values.
+pub fn is_union(b: [u8], s: Sched, flags: i64) -> bool {
+    value(b, s, DAY, 0) != ANY && value(b, s, DOW, 0) != ANY
+        && (flags & DAY_OR) != 0 && s.pairs == 0 && s.near == 0
+        && !((flags & CRON_BUG) != 0 && s.starred)
+}
+
+priv fn wall_search(b: [u8], s: Sched, now: i64, flags: i64, years: i64) -> i64 fails { Exhausted } {
+    let prev = (flags & PREV) != 0
+    if !is_union(b, s, flags) { return search(b, s, now, prev, years, false, false)? }
+    let by_day = search(b, s, now, prev, years, false, true) catch { Exhausted {} => -1 }
+    let by_dow = search(b, s, now, prev, years, true, false) catch { Exhausted {} => -1 }
+    if by_day < 0 && by_dow < 0 { fail Exhausted {} }
+    if by_day < 0 { return by_dow }
+    if by_dow < 0 { return by_day }
+    if prev == (by_day > by_dow) { by_day } else { by_dow }
+}
+
+/// Up to `out.len()` run times in a row on a clock with a fixed offset. `now` is in microseconds and the
+/// answers are in seconds, both from 1970-01-01 on the wall clock. Returns how many were found, or -1 for
+/// a record that is not a schedule.
+@export("cb_walk")
+pub fn walk(record: [u8], now: i64, flags: i64, years: i64, mut out: [i64]) -> i64 {
+    let s = read_sched(record) catch { BadRecord {} => return -1 }
+    let at = now + EPOCH_SECS * MICROS
+    for i in 0..out.len() {
+        let t = wall_search(record, s, at, flags, years) catch { Exhausted {} => return i.to_i64() }
+        out[i] = t - EPOCH_SECS
+        at = t * MICROS
+    }
+    out.len().to_i64()
+}
+
+/// The day of the month of the first `dow` (Sunday is 0) times 100, plus the length of the month.
+@export("cb_first_weekday")
+pub fn first_weekday_of(year: i64, month: i64, dow: i64) -> i64 {
+    if year < 1 || year > 9999 || month < 1 || month > 12 { return -1 }
+    first_weekday(year, month, ((dow % 7) + 7) % 7) * 100 + month_len(year, month)
+}
+
+@export("cb_nearest_weekday")
+pub fn nearest_weekday_of(year: i64, month: i64, day: i64) -> i64 {
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 { return -1 }
+    nearest_weekday(year, month, day)
+}

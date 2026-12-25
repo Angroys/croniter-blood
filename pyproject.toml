@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "croniter-blood"
+version = "8.0.1"
+description = "croniter 8.0.1 rebuilt in Blood: next and previous run times of cron expressions"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[tool.setuptools]
+packages = ["croniter_blood"]
+
+[tool.setuptools.package-data]
+croniter_blood = ["_core.dylib"]

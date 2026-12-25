@@ -1,0 +1,183 @@
+/// Run times on a clock whose offset from UTC changes.
+///
+/// Only Python knows the rules of a `tzinfo`, so the search is a machine that stops when it needs to know
+/// how one wall clock time maps to UTC, and goes on when the caller has written the answer.
+///
+/// The state is 40 numbers. Head: 0 now (wall, us), 1 offset of now (us), 2 flags, 3 years, 4 begun,
+/// 5 result wall (s), 6 result pick, 7 result timestamp (us).
+/// Then two searches of 16 numbers, at 8 and 24:
+///   0 phase, 1 status, 2 wall time asked about (s),
+///   answer: 3 kind, 4 wall (s), 5 offset A (us), 6 offset B (us)
+///   7 plain time, 8..10 kept candidate (wall, offset, pick), 11 alternative, 12..13 known gap
+/// All wall times in the state count from 1970-01-01.
+namespace cronblood
+
+/// Offsets A and B are those of is_dst true and false, not of fold 0 and 1.
+const IS_DST: i64 = 8
+
+const RUNNING: i64 = 0
+const FOUND: i64 = 1
+const NOTHING: i64 = 2
+const BROKEN: i64 = 3
+
+/// Kinds of answer.
+const NO_DATE: i64 = -1
+const GAP: i64 = 0
+const ONE: i64 = 1
+const TWICE: i64 = 2
+
+struct Broken {}
+
+@derive(Copy)
+struct Moment {
+    wall: i64
+    offset: i64
+    /// Which of the caller's two datetimes this is: 0 for A, 1 for B.
+    pick: i64
+    exists: bool
+}
+
+/// Real time in microseconds. Python cannot express one outside the calendar.
+priv fn utc(m: Moment) -> i64 fails { Exhausted } {
+    let t = (m.wall + EPOCH_SECS) * MICROS - m.offset
+    if t < 0 || t >= (MAX_DAY + 1) * DAY_SECS * MICROS { fail Exhausted {} }
+    t
+}
+
+priv fn succeeds(a: i64, b: i64, prev: bool) -> bool { if prev { a < b } else { a > b } }
+
+/// Turn the caller's answer into the reading of the wall clock closest to `now` in the search direction.
+priv fn moment(st: [i64], o: u64, now: i64, prev: bool) -> Moment fails { Exhausted, Broken } {
+    let kind = st[o + 3]
+    if kind == NO_DATE { fail Exhausted {} }
+    let a = Moment { wall: st[o + 4], offset: st[o + 5], pick: 0, exists: kind != GAP }
+    let b = Moment { wall: a.wall, offset: st[o + 6], pick: 1, exists: a.exists }
+    if kind == GAP { return a }
+    if (st[2] & IS_DST) != 0 {
+        if kind == ONE { return a }
+        // Whichever is earlier in real time comes first; equal ones keep their order, reversed looking back.
+        let a_first = if prev { b.offset > a.offset } else { a.offset >= b.offset }
+        let first = if a_first { a } else { b }
+        let second = if a_first { b } else { a }
+        return if succeeds(utc(first)?, now, prev) { first } else { second }
+    }
+    let near = if prev { b } else { a }
+    let far = if prev { a } else { b }
+    if near.offset == far.offset { return near }
+    if (utc(near)? > utc(far)?) != prev { fail Broken {} }
+    if succeeds(utc(near)?, now, prev) { return near }
+    if !succeeds(utc(far)?, now, prev) { fail Broken {} }
+    far
+}
+
+struct Search {
+    free_day: bool
+    free_dow: bool
+}
+
+priv fn plain(b: [u8], s: Sched, st: [i64], from: i64, how: Search) -> i64 fails { Exhausted } {
+    search(b, s, from + EPOCH_SECS * MICROS, (st[2] & PREV) != 0, st[3], how.free_day, how.free_dow)? - EPOCH_SECS
+}
+
+priv fn keep(mut st: [i64], o: u64, m: Moment) {
+    st[o + 8] = m.wall
+    st[o + 9] = m.offset
+    st[o + 10] = m.pick
+}
+
+/// Go on until a question or the end. Returns the new status.
+priv fn advance(b: [u8], s: Sched, mut st: [i64], o: u64, how: Search) -> i64 fails { Exhausted, Broken } {
+    let prev = (st[2] & PREV) != 0
+    let now = st[0] + EPOCH_SECS * MICROS - st[1]
+    if st[o] == 0 {
+        st[o + 7] = plain(b, s, st, st[0], how)?
+        st[o + 2] = st[o + 7]
+        st[o] = 1
+        return RUNNING
+    }
+    if st[o] != 3 {
+        let m = moment(st, o, now, prev)?
+        let search_on = false
+        if !m.exists {
+            // B carries the start of the gap when looking back; A's wall time is its end.
+            let low = if prev { st[o + 6] } else { st[o + 2] }
+            st[o + 12] = low
+            st[o + 13] = m.wall - 60
+            search_on = st[o] == 2 || !succeeds(utc(m)?, now, prev) || s.open[1]
+        }
+        if search_on {
+            while true {
+                st[o + 7] = plain(b, s, st, st[o + 7] * MICROS, how)?
+                if st[o + 7] < st[o + 12] || st[o + 7] > st[o + 13] { break }
+            }
+            st[o + 2] = st[o + 7]
+            st[o] = 2
+            return RUNNING
+        }
+        keep(mut st, o, m)
+        if m.offset == st[1] { return FOUND }
+        let from = st[0] + m.offset - st[1]
+        let abs = from + EPOCH_SECS * MICROS
+        if abs < 0 || abs >= (MAX_DAY + 1) * DAY_SECS * MICROS { fail Exhausted {} }
+        st[o + 11] = plain(b, s, st, from, how)?
+        st[o + 2] = st[o + 11]
+        st[o] = 3
+        return RUNNING
+    }
+    let alt = moment(st, o, now, prev)?
+    if !alt.exists { return FOUND }
+    if succeeds(utc(alt)?, now, prev) {
+        let kept = Moment { wall: st[o + 8], offset: st[o + 9], pick: st[o + 10], exists: true }
+        if succeeds(utc(kept)?, utc(alt)?, prev) { keep(mut st, o, alt) }
+        return FOUND
+    }
+    let passed = if prev { st[o + 11] <= st[o + 7] } else { st[o + 11] >= st[o + 7] }
+    if passed { return FOUND }
+    st[o + 11] = plain(b, s, st, st[o + 11] * MICROS, how)?
+    st[o + 2] = st[o + 11]
+    RUNNING
+}
+
+priv fn run(b: [u8], s: Sched, mut st: [i64], o: u64, how: Search) {
+    if st[o + 1] != RUNNING { return }
+    let r = advance(b, s, mut st, o, how) catch {
+        Exhausted {} => NOTHING,
+        Broken {} => BROKEN,
+    }
+    st[o + 1] = r
+}
+
+/// Returns 0 with the result in the head, 1 if there is no run time, 2 for a failed internal check,
+/// 3 when an answer is needed for each search that is still running, or -1 for a bad call.
+@export("cb_zoned")
+pub fn zoned(record: [u8], mut st: [i64]) -> i64 {
+    if st.len() != 40 { return -1 }
+    let s = read_sched(record) catch { BadRecord {} => return -1 }
+    let both = is_union(record, s, st[2])
+    if st[4] == 0 {
+        st[4] = 1
+        for i in 8..40 { st[i] = 0 }
+        if !both { st[25] = NOTHING }
+    }
+    run(record, s, mut st, 8, Search { free_day: false, free_dow: both })
+    if both { run(record, s, mut st, 24, Search { free_day: true, free_dow: false }) }
+    if st[9] == BROKEN { return 2 }
+    if st[9] == RUNNING || st[25] == RUNNING { return 3 }
+    if st[25] == BROKEN { return 2 }
+    if st[9] == NOTHING && st[25] == NOTHING { return 1 }
+    let o: u64 = 8
+    if st[9] == NOTHING {
+        o = 24
+    } else if st[25] == FOUND {
+        let prev = (st[2] & PREV) != 0
+        // Two datetimes with one tzinfo compare by wall clock.
+        let real = (st[2] & IS_DST) != 0
+        let first = if real { st[16] * MICROS - st[17] } else { st[16] }
+        let second = if real { st[32] * MICROS - st[33] } else { st[32] }
+        if !succeeds(second, first, prev) { o = 24 }
+    }
+    st[5] = st[o + 8]
+    st[6] = st[o + 10]
+    st[7] = st[o + 8] * MICROS - st[o + 9]
+    0
+}

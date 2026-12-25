@@ -1,0 +1,850 @@
+/// Reading a cron expression into the record that `schedule.blood` describes.
+namespace cronblood
+
+const HAS_HASH: i64 = 1
+const SECOND_FIRST: i64 = 2
+const FROM_START: i64 = 4
+const STRICT: i64 = 8
+const RESCUE: i64 = 16
+const SPLIT_ONLY: i64 = 32
+const PRE_EXPANDED: i64 = 64
+
+/// What the caller gets back: the kind times 2^32, plus the length of `out` used (or a number).
+const OK: i64 = 0
+const BAD_CRON: i64 = 1
+const NOT_ALPHA: i64 = 2
+const MIXED_NTH: i64 = 3
+const NEED_RANDOM: i64 = 4
+const NEED_CLOCK: i64 = 5
+const NEED_LEAP: i64 = 6
+const INT_TOO_LONG: i64 = 7
+const NEED_ROOM: i64 = 8
+
+const KIND: i64 = 4294967296
+/// Stands for every larger number, which no field can hold.
+const HUGE: i64 = 1000000000000000
+
+const LOW: [i64; 7] = [0, 0, 1, 1, 0, 0, 1970]
+const HIGH: [i64; 7] = [59, 23, 31, 12, 6, 59, 2099]
+const FULL: [u64; 7] = [60, 24, 31, 12, 7, 60, 130]
+
+/// `kind` is one of the constants above; `n` is its number, if it has one. Text goes to `Parser.out`.
+pub struct Stop {
+    kind: i64
+    n: i64 = 0
+}
+
+@derive(Copy)
+struct Piece {
+    from: u64
+    to: u64
+}
+
+/// The settings, in the order the caller passes them:
+/// 0 flags, 1 digits an int may have (0 for no limit), 2 may February have 29 days (0, 1, 2 to ask the year field, -1 unknown), 3 clock known,
+/// 4..10 clock (minute, hour, day, month, weekday, second, year), 11 random numbers, 12.. those numbers.
+const SET: u64 = 12
+
+struct Parser {
+    /// The message, the record, or the data a question needs.
+    out: std.bytes.Bytes
+    words: Vec<Piece>
+    drawn: u64
+    digits: u64
+    flags: i64
+    values: std.bytes.Bytes
+    count: [u64; 7]
+    pairs: Vec<u8>
+    near: i64
+    literals: i64
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn all_digits(t: [u8]) -> bool {
+    for c in t { if !digit(c) { return false } }
+    t.len() > 0
+}
+
+/// The number, or `.None` when Python refuses to read one that long.
+priv fn number(t: [u8], limit: u64) -> Option<i64> {
+    if limit > 0 && t.len() > limit { return .None }
+    let n: i64 = 0
+    for c in t {
+        n = n * 10 + (c - '0').to_i64()
+        if n > HUGE { n = HUGE }
+    }
+    .Some(n)
+}
+
+/// Compare two runs of digits by value, whatever their length.
+priv fn less(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && a[i] == '0' { i += 1 }
+    while j < b.len() && b[j] == '0' { j += 1 }
+    if a.len() - i != b.len() - j { return a.len() - i < b.len() - j }
+    while i < a.len() {
+        if a[i] != b[j] { return a[i] < b[j] }
+        i += 1
+        j += 1
+    }
+    false
+}
+
+priv fn same(t: [u8], w: [u8]) -> bool {
+    if t.len() != w.len() { return false }
+    for i in 0..t.len() { if t[i] != w[i] { return false } }
+    true
+}
+
+priv fn index_of(t: [u8], c: u8) -> u64 { std.bytes.find_byte(t, 0, t.len(), c) }
+
+const MONTH_NAMES: [u8; 36] = b"janfebmaraprmayjunjulaugsepoctnovdec"
+const DAY_NAMES: [u8; 21] = b"sunmontuewedthufrisat"
+
+priv fn name_in(t: [u8], names: [u8]) -> i64 {
+    if t.len() != 3 { return -1 }
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == t[0] && names[i + 1] == t[1] && names[i + 2] == t[2] { return (i / 3).to_i64() }
+        i += 3
+    }
+    -1
+}
+
+/// Fail with "[expression]" and then `text`.
+priv fn refuse(mut p: Parser, expr: [u8], text: str) -> Stop {
+    p.out.clear()
+    p.out.push_byte('[')
+    p.out.push_bytes(expr)
+    p.out.push_byte(']')
+    p.out.push_str(text)
+    Stop { kind: BAD_CRON }
+}
+
+priv fn push_words(mut p: Parser, low: [u8]) {
+    for i in 0..p.words.len() {
+        if i > 0 { p.out.push_byte(' ') }
+        p.out.push_bytes(low[p.words[i].from..p.words[i].to])
+    }
+}
+
+/// A name's number; `LAST` for the letter l in the day field.
+priv fn by_name(mut p: Parser, f: u64, t: [u8], low: [u8]) -> i64 fails { Stop } {
+    if f == 2 && t.len() == 1 && t[0] == 'l' { return LAST }
+    if f == 3 {
+        let n = name_in(t, MONTH_NAMES)
+        if n >= 0 { return n + 1 }
+    }
+    if f == 4 {
+        let n = name_in(t, DAY_NAMES)
+        if n >= 0 { return n }
+    }
+    p.out.clear()
+    p.out.push_byte('[')
+    push_words(mut p, low)
+    p.out.push_str("] is not acceptable")
+    fail Stop { kind: NOT_ALPHA }
+}
+
+/// Weekday 7 is Sunday too.
+priv fn alias(f: u64, n: i64) -> i64 { if f == 4 && n == 7 { 0 } else { n } }
+
+// ---- H and R -------------------------------------------------------------------------------------------
+
+struct Hashed {
+    random: bool
+    ranged: bool
+    begin: Piece
+    end: Piece
+    divided: bool
+    divisor: Piece
+}
+
+/// h, r, h(1-5), h/3, h(1-5)/3.
+priv fn read_hashed(t: [u8]) -> Option<Hashed> {
+    let n = t.len()
+    if n == 0 || (t[0] != 'h' && t[0] != 'r') { return .None }
+    let none = Piece { from: 0, to: 0 }
+    let h = Hashed { random: t[0] == 'r', ranged: false, begin: none, end: none, divided: false, divisor: none }
+    let i: u64 = 1
+    if i < n && t[i] == '(' {
+        let a = i + 1
+        let b = a
+        while b < n && digit(t[b]) { b += 1 }
+        if b == a || b >= n || t[b] != '-' { return .None }
+        let c = b + 1
+        let d = c
+        while d < n && digit(t[d]) { d += 1 }
+        if d == c || d >= n || t[d] != ')' { return .None }
+        h.ranged = true
+        h.begin = Piece { from: a, to: b }
+        h.end = Piece { from: c, to: d }
+        i = d + 1
+    }
+    if i < n {
+        if t[i] != '/' || !all_digits(t[i + 1..n]) { return .None }
+        h.divided = true
+        h.divisor = Piece { from: i + 1, to: n }
+    }
+    .Some(h)
+}
+
+/// A number from `begin..=end` that the hash (or chance) picks.
+priv fn draw(mut p: Parser, f: u64, random: bool, hash: [u8], set: [i64], begin: i64, end: i64) -> i64 fails { Stop } {
+    let crc: i64 = 0
+    if random {
+        if p.drawn >= set[11].to_u64() { fail Stop { kind: NEED_RANDOM } }
+        crc = set[SET + p.drawn]
+        p.drawn += 1
+    } else {
+        crc = std.hash.crc32(hash).to_i64()
+    }
+    (crc >> f.to_i64()) % (end - begin + 1) + begin
+}
+
+/// Rewrite an H or R field as plain cron text. False when it is neither.
+priv fn unhash(mut p: Parser, f: u64, t: [u8], hash: [u8], set: [i64], mut into: std.bytes.Bytes) -> bool fails { Stop } {
+    let .Some(h) = read_hashed(t) else { return false }
+    if !h.random && (p.flags & HAS_HASH) == 0 {
+        p.out.clear()
+        p.out.push_str("Hashed definitions must include hash_id")
+        fail Stop { kind: BAD_CRON }
+    }
+    let begin = LOW[f]
+    let end = HIGH[f]
+    if h.ranged {
+        let bt = t[h.begin.from..h.begin.to]
+        let et = t[h.end.from..h.end.to]
+        let far = " is not acceptable, out of range"
+        let .Some(b) = number(bt, p.digits) else { fail refuse(mut p, t, far) }
+        let .Some(e) = number(et, p.digits) else { fail refuse(mut p, t, far) }
+        if !less(bt, et) {
+            p.out.clear()
+            p.out.push_str("Range end must be greater than range begin")
+            fail Stop { kind: BAD_CRON }
+        }
+        if alias(f, b) < begin || alias(f, b) > end || alias(f, e) < begin || alias(f, e) > end {
+            fail refuse(mut p, t, far)
+        }
+        begin = b
+        end = e
+    }
+    if !h.divided {
+        into.push_i64(draw(mut p, f, h.random, hash, set, begin, end)?)
+        return true
+    }
+    let divisor = number(t[h.divisor.from..h.divisor.to], p.digits) ?? 0
+    if divisor == 0 {
+        p.out.clear()
+        p.out.push_str("Bad expression: ")
+        p.out.push_bytes(t)
+        fail Stop { kind: BAD_CRON }
+    }
+    let x = begin
+    if (p.flags & FROM_START) == 0 {
+        let top = begin + divisor - 1
+        x = draw(mut p, f, h.random, hash, set, begin, if top < end { top } else { end })?
+        if x == end {
+            into.push_i64(x)
+            return true
+        }
+    }
+    into.push_i64(x)
+    into.push_byte('-')
+    into.push_i64(end)
+    into.push_byte('/')
+    into.push_i64(divisor)
+    true
+}
+
+// ---- Fields --------------------------------------------------------------------------------------------
+
+/// The values seen so far in one field.
+struct Values {
+    has: [bool; 131]
+    count: u64
+    star: bool
+    last: bool
+}
+
+priv fn add(mut v: Values, f: u64, n: i64) {
+    let i = (n - LOW[f]).to_u64()
+    if !v.has[i] {
+        v.has[i] = true
+        v.count += 1
+    }
+}
+
+priv fn add_pair(mut p: Parser, day: i64, nth: i64) {
+    let i: u64 = 0
+    while i < p.pairs.len() {
+        if p.pairs[i].to_i64() == day && p.pairs[i + 1].to_i64() == nth { return }
+        i += 2
+    }
+    p.pairs.push(day.to_u8())
+    p.pairs.push(nth.to_u8())
+}
+
+struct Range {
+    low: Piece
+    high: Piece
+    /// Empty when there is no step.
+    step: Piece
+    /// It was written as start/step, so `high` is the field's own end.
+    open_end: bool
+    /// It was written with a leading asterisk, so `low` is the field's own start.
+    star: bool
+}
+
+/// low-high, low-high/step, */step or start/step. Every other shape is `.None`.
+priv fn read_range(t: [u8]) -> Option<Range> {
+    let n = t.len()
+    let none = Piece { from: 0, to: 0 }
+    let r = Range { low: none, high: none, step: none, open_end: false, star: false }
+    if n > 2 && t[0] == '*' && t[1] == '/' && all_digits(t[2..n]) {
+        r.star = true
+        r.open_end = true
+        r.step = Piece { from: 2, to: n }
+        return .Some(r)
+    }
+    let dash = index_of(t, '-')
+    if dash > 0 && dash < n && !(n > 1 && t[0] == '*' && t[1] == '/') {
+        // The dash splits it, unless what follows is not "high" or "high/step".
+        let slash = std.bytes.find_byte(t, dash + 1, n, '/')
+        let clean = slash > dash + 1 && std.bytes.find_byte(t, dash + 1, n, '-') == n
+        if clean && (slash == n || all_digits(t[slash + 1..n])) {
+            r.low = Piece { from: 0, to: dash }
+            r.high = Piece { from: dash + 1, to: slash }
+            if slash < n { r.step = Piece { from: slash + 1, to: n } }
+            return .Some(r)
+        }
+    }
+    // start/step: split at the last slash that has text on both sides.
+    if n < 3 { return .None }
+    let i = n - 2
+    while i > 0 && t[i] != '/' { i -= 1 }
+    if i == 0 { return .None }
+    if index_of(t[0..i], '-') < i || !all_digits(t[i + 1..n]) { return .None }
+    r.low = Piece { from: 0, to: i }
+    r.step = Piece { from: i + 1, to: n }
+    r.open_end = true
+    .Some(r)
+}
+
+/// One bound of a range as a number, or `.None` for the letter l (which only the day field reads).
+priv fn bound(mut p: Parser, f: u64, t: [u8], low: [u8]) -> Option<i64> fails { Stop } {
+    if all_digits(t) { return number(t, p.digits) }
+    let n = by_name(mut p, f, t, low)?
+    if n == LAST { .None } else { .Some(n) }
+}
+
+priv fn push_bound(mut out: std.bytes.Bytes, f: u64, t: [u8]) {
+    // Names have become numbers by the time a message shows them.
+    let n = if f == 3 { name_in(t, MONTH_NAMES) + 1 } else if f == 4 { name_in(t, DAY_NAMES) } else { -1 }
+    if n > 0 || (n == 0 && f == 4) { out.push_i64(n) } else { out.push_bytes(t) }
+}
+
+priv fn bad_bands(mut p: Parser, expr: [u8], f: u64, low: [u8], high: [u8]) -> Stop {
+    let _ = refuse(mut p, expr, " bands '")
+    push_bound(mut p.out, f, low)
+    p.out.push_byte('-')
+    push_bound(mut p.out, f, high)
+    p.out.push_str("' in field ")
+    p.out.push_u64(f)
+    p.out.push_str(" are not acceptable")
+    Stop { kind: BAD_CRON }
+}
+
+const NO_NTH: i64 = -1
+
+/// Add every value of a range. `nth` is `NO_NTH` or the number after `#`.
+priv fn add_range(mut p: Parser, mut v: Values, f: u64, t: [u8], r: Range, nth: i64, expr: [u8], low: [u8], set: [i64]) fails { Stop } {
+    let min = LOW[f]
+    let max = HIGH[f]
+    let low_text = t[r.low.from..r.low.to]
+    let high_text = t[r.high.from..r.high.to]
+    let to_last = f == 2 && !r.open_end && high_text.len() == 1 && high_text[0] == 'l'
+    // Names are looked up first, then the step is checked, then the numbers are read.
+    let lo: Option<i64> = .Some(min)
+    if !r.star { lo = bound(mut p, f, low_text, low)? }
+    let hi: Option<i64> = .Some(max)
+    if !r.open_end && !to_last { hi = bound(mut p, f, high_text, low)? }
+    let step: i64 = 1
+    if r.step.to > r.step.from {
+        step = number(t[r.step.from..r.step.to], p.digits) ?? 0
+        if step == 0 {
+            let _ = refuse(mut p, expr, " step '")
+            p.out.push_bytes(t[r.step.from..r.step.to])
+            p.out.push_str("' in field ")
+            p.out.push_u64(f)
+            p.out.push_str(" is not acceptable")
+            fail Stop { kind: BAD_CRON }
+        }
+    }
+    let end_text = std.bytes.Bytes.new()
+    if r.open_end { end_text.push_i64(max) } else if to_last { end_text.push_i64(31) } else { end_text.push_bytes(high_text) }
+    let .Some(a) = lo else { fail bad_bands(mut p, expr, f, low_text, end_text) }
+    let .Some(b) = hi else { fail bad_bands(mut p, expr, f, low_text, end_text) }
+    a = alias(f, a)
+    b = alias(f, b)
+    if a < min || b < min || a > max || b > max {
+        p.out.clear()
+        p.out.push_bytes(expr)
+        p.out.push_str(" is out of bands")
+        fail Stop { kind: BAD_CRON }
+    }
+    // "59/15" and "31-l" are one value. "5-5", written as a range, is the whole cycle.
+    let from_start = r.open_end && !r.star
+    let single = (from_start || to_last) && a == b
+    if a == b && !from_start && !to_last && f != 6 {
+        a = min
+        b = max
+    }
+    if (p.flags & FROM_START) != 0 && !single {
+        if set[3] == 0 { fail Stop { kind: NEED_CLOCK } }
+        let phase = (set[4 + f] - min) % step + min
+        if phase < a { phase += (a - phase + step - 1) / step * step }
+        if phase >= a && phase <= b { a = phase }
+    }
+    let list: Vec<i64> = []
+    if single {
+        list.push(a)
+    } else if a <= b {
+        push_steps(mut list, a, b, step)
+    } else {
+        if f == 6 {
+            let _ = refuse(mut p, expr, " is not acceptable, year range ")
+            p.out.push_i64(a)
+            p.out.push_byte('-')
+            p.out.push_i64(b)
+            p.out.push_str(" is reversed")
+            fail Stop { kind: BAD_CRON }
+        }
+        // Run to the field's end, then on from its start, keeping the rhythm of the step.
+        let at = a + (max - a) / step * step
+        let skipped = max - at
+        push_steps(mut list, a, max, step)
+        let skip = if at - min + step > max - min + 1 && skipped < step { step - skipped - 1 } else { 0 }
+        push_steps(mut list, min + skip, b, step)
+    }
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        add(mut v, f, list[i])
+        if nth != NO_NTH {
+            add_pair(mut p, list[i], nth)
+        } else if f == 4 {
+            p.literals |= 1 << list[i]
+        }
+    }
+}
+
+priv fn push_steps(mut list: Vec<i64>, from: i64, to: i64, step: i64) {
+    let x = from
+    while x <= to {
+        list.push(x)
+        x += step
+    }
+}
+
+/// Where the weekday part of "fri#2" or "l5" is, and its nth: 0 for the last one of the month.
+struct Special {
+    day: Piece
+    count: Piece
+    last: bool
+}
+
+priv fn is_word(c: u8) -> bool { digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn read_special(t: [u8]) -> Option<Special> {
+    let n = t.len()
+    if n > 1 && t[0] == 'l' && all_digits(t[1..n]) {
+        return .Some(Special { day: Piece { from: 1, to: n }, count: Piece { from: 0, to: 0 }, last: true })
+    }
+    let hash = index_of(t, '#')
+    if hash == 0 || hash >= n || !all_digits(t[hash + 1..n]) { return .None }
+    let day = t[0..hash]
+    let s = Special { day: Piece { from: 0, to: hash }, count: Piece { from: hash + 1, to: n }, last: false }
+    let dash = index_of(day, '-')
+    if dash == hash {
+        for c in day { if !is_word(c) { return .None } }
+        return .Some(s)
+    }
+    let a = day[0..dash]
+    let b = day[dash + 1..hash]
+    let fits = all_digits(a) && all_digits(b)
+        || name_in(a, DAY_NAMES) >= 0 && name_in(b, DAY_NAMES) >= 0
+        || name_in(a, MONTH_NAMES) >= 0 && name_in(b, MONTH_NAMES) >= 0
+    if fits { .Some(s) } else { .None }
+}
+
+/// The digits of 15w or w15.
+priv fn read_near(t: [u8]) -> Option<Piece> {
+    let n = t.len()
+    if n < 2 { return .None }
+    if t[n - 1] == 'w' && all_digits(t[0..n - 1]) { return .Some(Piece { from: 0, to: n - 1 }) }
+    if t[0] == 'w' && all_digits(t[1..n]) { return .Some(Piece { from: 1, to: n }) }
+    .None
+}
+
+/// One item of a comma-separated field.
+priv fn read_item(mut p: Parser, mut v: Values, f: u64, whole: [u8], alone: bool, expr: [u8], low: [u8], set: [i64]) fails { Stop } {
+    let far = " is not acceptable, out of range"
+    if all_digits(whole) {
+        let .Some(n) = number(whole, p.digits) else { fail refuse(mut p, expr, far) }
+        n = alias(f, n)
+        if n < LOW[f] || n > HIGH[f] { fail refuse(mut p, expr, far) }
+        add(mut v, f, n)
+        if f == 4 { p.literals |= 1 << n }
+        return
+    }
+    if whole.len() == 1 && whole[0] == '*' {
+        v.star = true
+        return
+    }
+    let part = Piece { from: 0, to: whole.len() }
+    let nth = NO_NTH
+    if f == 4 {
+        if read_special(whole) is .Some(s) {
+            part = s.day
+            if s.last {
+                nth = 0
+            } else {
+                let count = whole[s.count.from..s.count.to]
+                nth = number(count, p.digits) ?? 0
+                if nth < 1 || nth > 5 {
+                    let _ = refuse(mut p, expr, " is not acceptable. Invalid day_of_week value: '")
+                    p.out.push_bytes(count)
+                    p.out.push_byte('\'')
+                    fail Stop { kind: BAD_CRON }
+                }
+            }
+        }
+    }
+    let t = whole[part.from..part.to]
+    if f == 2 {
+        if read_near(t) is .Some(w) {
+            let text = t[w.from..w.to]
+            let day = number(text, p.digits) ?? 0
+            if day < 1 || day > 31 {
+                let _ = refuse(mut p, expr, " is not acceptable, nearest weekday day value '")
+                p.out.push_bytes(text)
+                p.out.push_str("' out of range")
+                fail Stop { kind: BAD_CRON }
+            }
+            if !alone {
+                fail refuse(mut p, expr, " is not acceptable. 'W' can only be used with a single day value, not in a list or range")
+            }
+            p.near = day
+            add(mut v, f, day)
+            return
+        }
+    }
+    if read_range(t) is .Some(r) {
+        add_range(mut p, mut v, f, t, r, nth, expr, low, set)?
+        return
+    }
+    if t.len() > 0 && t[0] == '-' {
+        fail refuse(mut p, expr, " is not acceptable, negative numbers not allowed")
+    }
+    let n: i64 = 0
+    if all_digits(t) {
+        let .Some(x) = number(t, p.digits) else { fail Stop { kind: INT_TOO_LONG, n: t.len().to_i64() } }
+        n = x
+    } else {
+        n = by_name(mut p, f, t, low)?
+        if n == LAST {
+            v.last = true
+            return
+        }
+    }
+    n = alias(f, n)
+    if n < LOW[f] || n > HIGH[f] { fail refuse(mut p, expr, far) }
+    add(mut v, f, n)
+    if f == 4 {
+        if nth != NO_NTH { add_pair(mut p, n, nth) } else { p.literals |= 1 << n }
+    }
+}
+
+const STAR: [u8; 1] = b"*"
+
+priv fn is_star(low: [u8], w: Piece) -> bool { w.to == w.from + 1 && low[w.from] == '*' }
+
+priv fn read_field(mut p: Parser, f: u64, given: [u8], expr: [u8], low: [u8], set: [i64]) fails { Stop } {
+    let t = given
+    if index_of(t, '?') < t.len() {
+        if t.len() > 1 { fail refuse(mut p, expr, " is not acceptable. Question mark can not used with other characters") }
+        if f != 2 && f != 4 {
+            fail refuse(mut p, expr, " is not acceptable. Question mark can only used in day_of_month or day_of_week")
+        }
+        t = STAR
+    }
+    let v = Values { has: [false; 131], count: 0, star: false, last: false }
+    // Items are read from the last to the first, so the last mistake is the one reported.
+    let to = t.len()
+    while true {
+        let from = to
+        while from > 0 && t[from - 1] != ',' { from -= 1 }
+        read_item(mut p, mut v, f, t[from..to], from == 0 && to == t.len(), expr, low, set)?
+        if from == 0 { break }
+        to = from - 1
+    }
+    let n = v.count + (if v.star { 1 } else { 0 })
+    if n == FULL[f] && !v.last {
+        let kept = f == 2 && !is_star(low, p.words[4]) || f == 4 && !is_star(low, p.words[2])
+        if !kept {
+            v.count = 0
+            v.star = true
+        }
+    }
+    let total: u64 = 0
+    if v.star {
+        p.values.push_u16_le(65535)
+        total += 1
+    }
+    if v.count > 0 {
+        for i in 0..(HIGH[f] - LOW[f] + 1).to_u64() {
+            if v.has[i] { p.values.push_u16_le((LOW[f] + i.to_i64()).to_u16()) }
+        }
+        total += v.count
+    }
+    if v.last {
+        p.values.push_u16_le(65534)
+        total += 1
+    }
+    p.count[f] = total
+}
+
+priv fn field_value(p: Parser, f: u64, i: u64) -> i64 {
+    let at = i
+    for k in 0..f { at += p.count[k] }
+    u16_at(p.values, at * 2)
+}
+
+/// Plain weekdays next to `#` or `L` ones have no single meaning.
+priv fn check_mixed(mut p: Parser) fails { Stop } {
+    if p.pairs.is_empty() { return }
+    let named: i64 = 0
+    let i: u64 = 0
+    while i < p.pairs.len() {
+        named |= 1 << p.pairs[i].to_i64()
+        i += 2
+    }
+    let mixed: i64 = 0
+    for k in 0..p.count[4] {
+        let d = field_value(p, 4, k)
+        if d != ANY && (named >> d) & 1 == 0 { mixed |= 1 << d }
+    }
+    if p.literals != 127 { mixed |= p.literals & named }
+    if mixed == 0 || p.count[4] == FULL[4] { return }
+    p.out.clear()
+    // The caller shows these as sets: the values of the field (bit 7 for an asterisk), then the plain ones.
+    let shown: i64 = 0
+    for k in 0..p.count[4] {
+        let d = field_value(p, 4, k)
+        shown |= if d == ANY { 128 } else { 1 << d }
+    }
+    p.out.push_byte(shown.to_u8())
+    p.out.push_byte(if p.literals == 127 { 0 } else { p.literals.to_u8() })
+    for b in p.pairs { p.out.push_byte(b) }
+    fail Stop { kind: MIXED_NTH }
+}
+
+priv fn push_list(mut out: std.bytes.Bytes, xs: Vec<i64>) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_i64(xs[i])
+    }
+    out.push_byte(']')
+}
+
+/// Refuse days that no named month has, such as 31 February.
+priv fn check_strict(mut p: Parser, expr: [u8], fields: u64, set: [i64]) fails { Stop } {
+    let only_star = p.count[4] == 1 && field_value(p, 4, 0) == ANY
+    if (p.flags & RESCUE) != 0 && !only_star && p.pairs.is_empty() { return }
+    let days: Vec<i64> = []
+    let months: Vec<i64> = []
+    for i in 0..p.count[2] {
+        let d = field_value(p, 2, i)
+        if d == LAST { return }
+        if d != ANY && d != p.near { days.push(d) }
+    }
+    for i in 0..p.count[3] {
+        let m = field_value(p, 3, i)
+        if m != ANY { months.push(m) }
+    }
+    if days.is_empty() || months.is_empty() { return }
+    let longest: i64 = 0
+    for m in months {
+        let n = month_len(2001, m)
+        if m == 2 {
+            let leap = set[2]
+            if leap < 0 {
+                fail Stop { kind: NEED_LEAP }
+            }
+            if leap == 2 {
+                leap = 1
+                if fields > 6 && !(p.count[6] == 1 && field_value(p, 6, 0) == ANY) {
+                    let known = false
+                    let any = false
+                    for i in 0..p.count[6] {
+                        let y = field_value(p, 6, i)
+                        if y != ANY {
+                            known = true
+                            if is_leap(y) { any = true }
+                        }
+                    }
+                    if known && !any { leap = 0 }
+                }
+            }
+            if leap == 1 { n = 29 }
+        }
+        if n > longest { longest = n }
+    }
+    if days[0] <= longest { return }
+    let _ = refuse(mut p, expr, " is not acceptable. Day(s) ")
+    push_list(mut p.out, days)
+    p.out.push_str(" can never occur in month(s) ")
+    push_list(mut p.out, months)
+    fail Stop { kind: BAD_CRON }
+}
+
+/// The plain and the hashed meaning of an @name.
+priv fn shortcut(low: [u8], hashed: bool) -> str {
+    if low.len() < 6 || low[0] != '@' { return "" }
+    if same(low, "@midnight") { return if hashed { "h h(0-2) * * * h" } else { "0 0 * * *" } }
+    if same(low, "@hourly") { return if hashed { "h * * * * h" } else { "0 * * * *" } }
+    if same(low, "@daily") { return if hashed { "h h * * * h" } else { "0 0 * * *" } }
+    if same(low, "@weekly") { return if hashed { "h h * * h h" } else { "0 0 * * 0" } }
+    if same(low, "@monthly") { return if hashed { "h h h(1-28) * * h" } else { "0 0 1 * *" } }
+    if same(low, "@yearly") || same(low, "@annually") { return if hashed { "h h h(1-28) h * h" } else { "0 0 1 1 *" } }
+    ""
+}
+
+priv fn read_all(mut p: Parser, expr: [u8], given: [u8], hash: [u8], pre: [u8], set: [i64]) fails { Stop } {
+    let text = shortcut(given, (p.flags & HAS_HASH) != 0)
+    let short = text.len() > 0
+    let low: [u8] = if short { text } else { given }
+    let at: u64 = 0
+    let n = low.len()
+    while at < n {
+        while at < n && blank(low[at]) { at += 1 }
+        let from = at
+        while at < n && !blank(low[at]) { at += 1 }
+        if at > from {
+            if p.words.len() == 7 {
+                p.words.clear()
+                break
+            }
+            p.words.push(Piece { from, to: at })
+        }
+    }
+    let fields = p.words.len()
+    if fields < 5 {
+        p.out.push_str("Exactly 5, 6 or 7 columns has to be specified for iterator expression.")
+        fail Stop { kind: BAD_CRON }
+    }
+    if fields > 5 && (p.flags & SECOND_FIRST) != 0 && !short {
+        let first = p.words[0]
+        for i in 0..5 { p.words[i] = p.words[i + 1] }
+        p.words[5] = first
+    }
+    if (p.flags & SPLIT_ONLY) != 0 {
+        push_words(mut p, low)
+        return
+    }
+    let pre_at: u64 = 0
+    for f in 0..fields {
+        if (p.flags & PRE_EXPANDED) != 0 {
+            let end = std.bytes.find_byte(pre, pre_at, pre.len(), 0)
+            read_field(mut p, f, pre[pre_at..end], expr, low, set)?
+            pre_at = if end < pre.len() { end + 1 } else { end }
+            continue
+        }
+        let w = low[p.words[f].from..p.words[f].to]
+        if w[0] == 'h' || w[0] == 'r' {
+            let plain_text = std.bytes.Bytes.new()
+            if unhash(mut p, f, w, hash, set, mut plain_text)? {
+                read_field(mut p, f, plain_text, expr, low, set)?
+                continue
+            }
+        }
+        read_field(mut p, f, w, expr, low, set)?
+    }
+    check_mixed(mut p)?
+    if (p.flags & STRICT) != 0 { check_strict(mut p, expr, fields, set)? }
+    p.out.clear()
+    p.out.push_byte(fields.to_u8())
+    p.out.push_byte(if low[p.words[2].from] == '*' || low[p.words[4].from] == '*' { 1 } else { 0 })
+    p.out.push_u16_le((p.pairs.len() / 2).to_u16())
+    p.out.push_u16_le(if p.near > 0 { 1 } else { 0 })
+    for f in 0..7 { p.out.push_u16_le(p.count[f].to_u16()) }
+    p.out.push_bytes(p.values)
+    p.out.push_bytes(p.pairs)
+    if p.near > 0 { p.out.push_byte(p.near.to_u8()) }
+    push_words(mut p, low)
+}
+
+/// Copy the parser's bytes out, or say how much room they need.
+priv fn hand_over(p: Parser, kind: i64, mut out: [u8]) -> i64 {
+    let n = p.out.len()
+    if n > out.len() { return NEED_ROOM * KIND + n.to_i64() }
+    let b = p.out.view_of()
+    for i in 0..n { out[i] = b[i] }
+    kind * KIND + n.to_i64()
+}
+
+priv fn new_parser(set: [i64]) -> Parser {
+    Parser {
+        out: std.bytes.Bytes.with_capacity(128),
+        words: Vec.with_capacity(7),
+        drawn: 0,
+        digits: set[1].to_u64(),
+        flags: set[0],
+        values: std.bytes.Bytes.with_capacity(256),
+        count: [0, 0, 0, 0, 0, 0, 0],
+        pairs: [],
+        near: 0,
+        literals: 0,
+    }
+}
+
+/// `low` is `expr` in lower case. `pre` holds fields that were expanded elsewhere, each ended by a zero byte.
+@export("cb_parse")
+pub fn parse(expr: [u8], low: [u8], hash: [u8], pre: [u8], set: [i64], mut out: [u8]) -> i64 {
+    if set.len() < SET || set[11] < 0 || set.len() < SET + set[11].to_u64() { return -1 }
+    let p = new_parser(set)
+    let kind = OK
+    let r = try {
+        read_all(mut p, expr, low, hash, pre, set)?
+        Stop { kind: OK }
+    } catch { Stop { kind, n } => Stop { kind, n } }
+    kind = r.kind
+    if kind == INT_TOO_LONG { return kind * KIND + r.n }
+    if kind == NEED_RANDOM || kind == NEED_CLOCK || kind == NEED_LEAP { return kind * KIND }
+    hand_over(p, kind, mut out)
+}
+
+/// The plain cron text of one H or R field, or kind 9 when it is not one.
+@export("cb_unhash")
+pub fn unhash_field(text: [u8], field: i64, hash: [u8], set: [i64], mut out: [u8]) -> i64 {
+    if set.len() < SET || field < 0 || field > 6 || set[11] < 0 || set.len() < SET + set[11].to_u64() { return -1 }
+    let p = new_parser(set)
+    let plain_text = std.bytes.Bytes.new()
+    let r = try {
+        if unhash(mut p, field.to_u64(), text, hash, set, mut plain_text)? { Stop { kind: OK } } else { Stop { kind: 9 } }
+    } catch { Stop { kind, n } => Stop { kind, n } }
+    if r.kind == OK {
+        p.out.clear()
+        p.out.push_bytes(plain_text)
+    }
+    hand_over(p, r.kind, mut out)
+}
+
+/// The CRC-32 of a hash id.
+@export("cb_crc")
+pub fn crc(data: [u8]) -> i64 { std.hash.crc32(data).to_i64() }
