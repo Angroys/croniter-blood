@@ -1,7 +1,6 @@
-# croniter-blood
+# croniter-blood: a Python croniter alternative in Blood for cron expression scheduling
 
-[croniter](https://github.com/pallets-eco/croniter) 8.0.1 rebuilt in the Blood language: next and previous run
-times of cron expressions, with the same names, arguments, results and errors.
+croniter-blood is an independent port of [croniter](https://github.com/pallets-eco/croniter) 8.0.1 in [Blood](https://github.com/anomalyco/blood) that computes next and previous run times of cron expressions with the same names, arguments, results and errors. It is for Python users on Apple silicon Macs who evaluate many cron expressions or long schedules and want faster iteration and lower memory use without changing `import croniter` code. The parsing and search logic run in Blood with no required dependencies, while Python handles argument checks, `tzinfo` offsets and random `R` fields; it has been built and tested only on Apple silicon macOS.
 
     from croniter_blood import croniter, croniter_range
     croniter("*/5 * * * *", datetime(2024, 1, 1)).get_next(datetime)
@@ -9,6 +8,8 @@ times of cron expressions, with the same names, arguments, results and errors.
 The parsing and the search are in Blood (`src/`). `croniter_blood/croniter.py` checks arguments, makes the Python
 objects, and answers what only Python knows: the offsets of a `tzinfo` and random numbers for `R` fields. It has
 no dependencies, and uses pytz only when you pass a pytz timezone.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Install
 
@@ -84,3 +85,17 @@ For naive times and fixed offsets, repeated `get_next` calls fetch up to 64 resu
 
 croniter is by Matsumoto Taichi, kiorky, Ash Berlin-Taylor, Jarek Potiuk and contributors, under the MIT licence.
 This port keeps that licence and notice: see `LICENSE`.
+
+## Questions
+
+### Can croniter-blood replace the Python croniter package?
+
+On macOS 15 or later with Apple silicon, it passes all 313 tests from croniter 8.0.1 and works with existing import croniter code without changes. It cannot replace croniter on other platforms because it is built and tested only on Apple silicon Macs, and it does not support changing RANGES, ALPHACONV, LOWMAP, LEN_MEANS_ALL or MONTHS_IN_YEAR, setting out-of-range values on parsed schedules, or overriding private methods like _calc or _calc_next. With an extra entry in EXPANDERS, all fields expand before the first is checked, so an expression with two mistakes can report a different one.
+
+### How much faster is croniter-blood than Python croniter?
+
+In measurements by this project on Apple silicon with Python 3.15, creating and finding the next run for 5,000 expressions took 21.1 ms versus 83.8 ms in croniter, and 20,000 consecutive datetime runs took 10.0 ms versus 71.8 ms (25.4 ms without 64-result batching). A 5-year naive croniter_range took 27.9 ms versus 230.2 ms, and a 1-year New York range took 34.3 ms versus 64.7 ms. Peak memory was 27.5 MB versus 32.3 MB for the range task and 39.6 MB versus 60.8 MB with 20,000 objects alive.
+
+### Does croniter-blood support timezones and pytz like croniter?
+
+Yes, the Python layer handles tzinfo offsets and uses pytz only when you pass a pytz timezone, while requiring no other dependencies. You can switch back to the original croniter for one run by setting BLOOD_OFF=croniter in the environment, or restore it permanently with pip uninstall croniter-blood.
